@@ -535,6 +535,12 @@ fn is_filler_word(clean: &str) -> bool {
             | "man"
             | "yo"
             | "wait"
+            | "thanks"
+            | "thank"
+            | "thx"
+            | "ty"
+            | "sorry"
+            | "cheers"
     )
 }
 
@@ -613,6 +619,13 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thank_you_is_not_actionable() {
+        assert_eq!(classify_speech_signal("thank you"), SteerSignal::PrepareSession);
+        assert_eq!(classify_speech_signal("thanks"), SteerSignal::PrepareSession);
+        assert!(!has_actionable_text("thank you"));
+    }
 
     #[test]
     fn wait_for_the_target_before_discarding_a_task() {

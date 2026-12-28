@@ -16,6 +16,10 @@ pub enum ProviderKind {
     OpenAiByok,
     AnthropicByok,
     GeminiByok,
+    LmStudio,
+    Ollama,
+    LlamaCpp,
+    LocalOpenAi,
 }
 
 impl ProviderKind {
@@ -45,6 +49,10 @@ impl ProviderKind {
             ProviderKind::OpenAiByok,
             ProviderKind::AnthropicByok,
             ProviderKind::GeminiByok,
+            ProviderKind::LmStudio,
+            ProviderKind::Ollama,
+            ProviderKind::LlamaCpp,
+            ProviderKind::LocalOpenAi,
         ]
     }
 
@@ -61,6 +69,10 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "openai-byok",
             ProviderKind::AnthropicByok => "anthropic-byok",
             ProviderKind::GeminiByok => "gemini-byok",
+            ProviderKind::LmStudio => "lm-studio",
+            ProviderKind::Ollama => "ollama",
+            ProviderKind::LlamaCpp => "llama-cpp",
+            ProviderKind::LocalOpenAi => "local-openai",
         }
     }
 
@@ -77,6 +89,10 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "OpenAI (BYOK)",
             ProviderKind::AnthropicByok => "Anthropic (BYOK)",
             ProviderKind::GeminiByok => "Gemini (BYOK)",
+            ProviderKind::LmStudio => "LM Studio (local)",
+            ProviderKind::Ollama => "Ollama (local)",
+            ProviderKind::LlamaCpp => "llama.cpp (local)",
+            ProviderKind::LocalOpenAi => "Local OpenAI-compatible",
         }
     }
 
@@ -93,6 +109,10 @@ impl ProviderKind {
             ProviderKind::OpenAiByok => "OpenAI",
             ProviderKind::AnthropicByok => "Anthropic",
             ProviderKind::GeminiByok => "Gemini",
+            ProviderKind::LmStudio => "LM Studio",
+            ProviderKind::Ollama => "Ollama",
+            ProviderKind::LlamaCpp => "llama.cpp",
+            ProviderKind::LocalOpenAi => "Local",
         }
     }
 
@@ -109,6 +129,10 @@ impl ProviderKind {
             "openai" | "openai-byok" => Some(ProviderKind::OpenAiByok),
             "anthropic" | "anthropic-byok" => Some(ProviderKind::AnthropicByok),
             "gemini" | "gemini-byok" => Some(ProviderKind::GeminiByok),
+            "lm-studio" | "lmstudio" => Some(ProviderKind::LmStudio),
+            "ollama" => Some(ProviderKind::Ollama),
+            "llama-cpp" | "llamacpp" => Some(ProviderKind::LlamaCpp),
+            "local-openai" | "local" => Some(ProviderKind::LocalOpenAi),
             _ => None,
         }
     }
@@ -116,8 +140,18 @@ impl ProviderKind {
     pub fn is_byok(&self) -> bool {
         matches!(
             self,
-            ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok
+            ProviderKind::OpenAiByok
+                | ProviderKind::AnthropicByok
+                | ProviderKind::GeminiByok
+                | ProviderKind::LmStudio
+                | ProviderKind::Ollama
+                | ProviderKind::LlamaCpp
+                | ProviderKind::LocalOpenAi
         )
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi)
     }
 }
 
@@ -506,6 +540,59 @@ fn find_handy_q8_nemotron() -> Option<String> {
     None
 }
 
+fn default_local_base_url() -> String { "http://127.0.0.1:1234/v1".to_string() }
+fn default_local_max_tokens() -> u32 { 1024 }
+fn default_local_context_length() -> u32 { 32768 }
+fn default_local_timeout_secs() -> u64 { 120 }
+fn default_true_local() -> bool { true }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalProviderConfig {
+    #[serde(default = "default_local_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_local_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_local_context_length")]
+    pub context_length: u32,
+    #[serde(default = "default_local_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true_local")]
+    pub stream: bool,
+    #[serde(default = "default_true_local")]
+    pub vision: bool,
+    /// "json" (BUADive JSON), "ui_tars" (UI-TARS action text), "auto"
+    #[serde(default = "default_action_format")]
+    pub action_format: String,
+    /// Send reasoning_effort/thinking controls. Many local servers reject them.
+    #[serde(default)]
+    pub send_reasoning: bool,
+    /// Optional chat template hint: "auto", "chatml", "qwen", "ui-tars"
+    #[serde(default = "default_chat_template")]
+    pub chat_template: String,
+}
+
+fn default_action_format() -> String { "auto".to_string() }
+fn default_chat_template() -> String { "auto".to_string() }
+
+impl Default for LocalProviderConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_local_base_url(),
+            api_key: String::new(),
+            max_tokens: default_local_max_tokens(),
+            context_length: default_local_context_length(),
+            timeout_secs: default_local_timeout_secs(),
+            stream: true,
+            vision: true,
+            action_format: default_action_format(),
+            send_reasoning: false,
+            chat_template: default_chat_template(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ByokConfig {
     #[serde(default)]
@@ -520,6 +607,8 @@ pub struct ByokConfig {
     pub gemini_api_key: String,
     #[serde(default)]
     pub gemini_base_url: String,
+    #[serde(default)]
+    pub local: LocalProviderConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

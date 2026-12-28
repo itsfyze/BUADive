@@ -56,12 +56,23 @@ impl ModelPromptProfile {
             };
         }
 
-        if m.contains("qwen") || m.contains("llava") || m.contains("internvl") || m.contains("local") || m.contains("ollama") {
+        if m.contains("ui-tars") || m.contains("uitars") {
+            return Self {
+                family: ModelFamily::LocalVlm,
+                label: "UI-TARS (local)",
+                prefer_set_of_mark: false,
+                addendum: "",
+            };
+        }
+
+        if m.contains("qwen") || m.contains("llava") || m.contains("internvl") || m.contains("local") || m.contains("ollama") || provider.is_local() {
             return Self {
                 family: ModelFamily::LocalVlm,
                 label: "Local VLM",
                 prefer_set_of_mark: true,
-                addendum: "\n[PROFILE: LOCAL VLM]\n- Emit ONE short JSON action object only. Prefer UIA `id` or Set-of-Mark `number` (`{\"tool\":\"click\",\"args\":{\"number\":3}}`) over raw x/y guesses.",
+                addendum: "
+[PROFILE: LOCAL VLM]
+- Emit ONE short JSON action object only. Prefer UIA id or Set-of-Mark number over raw x/y guesses.",
             };
         }
 

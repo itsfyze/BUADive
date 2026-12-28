@@ -58,6 +58,12 @@ fn endpoint_fingerprint(kind: &ProviderKind, byok: &ByokConfig) -> u64 {
             byok.gemini_base_url.trim().hash(&mut h);
             byok.gemini_api_key.trim().hash(&mut h);
         }
+        ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi => {
+            byok.local.base_url.trim().hash(&mut h);
+            byok.local.api_key.trim().hash(&mut h);
+            byok.local.action_format.trim().hash(&mut h);
+            byok.local.context_length.hash(&mut h);
+        }
         _ => {}
     }
     h.finish()

@@ -28,6 +28,11 @@ pub fn extract_decision(raw: &str) -> Result<AgentDecision> {
         return Err(anyhow!("empty model response"));
     }
 
+    // UI-TARS / text action format (common for local vision-action models).
+    if let Some(dec) = parse_ui_tars_decision(trimmed) {
+        return Ok(dec);
+    }
+
     // 1. Direct JSON parse (unfenced)
     let unfenced = strip_outer_fence(trimmed);
     if let Ok(val) = serde_json::from_str::<Value>(unfenced) {
@@ -355,6 +360,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_ui_tars_click_and_finished() {
+        let raw = "Thought: I need to click minimize.\nAction: click(start_box='(100,200)')";
+        let d = extract_decision(raw).unwrap();
+        match d {
+            AgentDecision::Steps { steps, .. } => {
+                assert_eq!(steps[0].tool, "click");
+                assert_eq!(steps[0].args["x"], 100);
+                assert_eq!(steps[0].args["y"], 200);
+            }
+            _ => panic!("expected steps"),
+        }
+
+        let done = extract_decision("Thought: done\nAction: finished(content='Minimized')").unwrap();
+        match done { AgentDecision::Done { summary, .. } => assert!(summary.contains("Minimized")), _ => panic!("expected done") }
+    }
+
+    use super::*;
+
+    #[test]
     fn parses_single_batch_and_fenced_decisions() {
         let d1 = extract_decision(r#"{"tool":"open_url","args":{"url":"https://youtube.com"}}"#).unwrap();
         match d1 {
@@ -419,3 +443,193 @@ mod tests {
         assert!(extract_decision(r#"{"steps":[{"args":{}}]}"#).is_err());
     }
 }
+
+fn parse_ui_tars_decision(raw: &str) -> Option<AgentDecision> {
+    // Accept common UI-TARS outputs:
+    // Thought: ...
+    // Action: click(start_box='(123,456)') / left_double(...) / right_single(...) / drag(...) / type(content='...') / hotkey(key='...') / scroll(...) / finished(content='...')
+    // Also point tags: <point>x y</point>
+    let lower = raw.to_ascii_lowercase();
+    let has_action = lower.contains("action:") || lower.contains("finished(") || lower.contains("click(") || lower.contains("type(") || lower.contains("scroll(") || lower.contains("hotkey(");
+    if !has_action { return None; }
+    // Don't steal normal JSON.
+    if raw.trim_start().starts_with('{') && (raw.contains("\"tool\"") || raw.contains("\"steps\"")) { return None; }
+
+    let mut thought: Option<String> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Thought:").or_else(|| t.strip_prefix("thought:")) {
+            let v = rest.trim();
+            if !v.is_empty() { thought = Some(v.chars().take(240).collect()); }
+        }
+    }
+
+    let mut steps: Vec<PlannedStep> = Vec::new();
+    let mut done_summary: Option<String> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        let l = t.to_ascii_lowercase();
+        let body = if let Some(rest) = t.strip_prefix("Action:") { rest.trim() }
+            else if let Some(rest) = t.strip_prefix("action:") { rest.trim() }
+            else if l.starts_with("click(") || l.starts_with("left_double(") || l.starts_with("right_single(") || l.starts_with("drag(") || l.starts_with("type(") || l.starts_with("hotkey(") || l.starts_with("scroll(") || l.starts_with("finished(") || l.starts_with("wait(") { t }
+            else { continue };
+        if body.is_empty() { continue; }
+        for part in split_actions(body) {
+            if let Some(sum) = parse_ui_tars_finished(&part) { done_summary = Some(sum); continue; }
+            if let Some(step) = parse_ui_tars_action_call(&part) { steps.push(step); }
+        }
+    }
+    if let Some(summary) = done_summary {
+        if steps.is_empty() { return Some(AgentDecision::Done { thought, summary }); }
+    }
+    if steps.is_empty() { return None; }
+    Some(AgentDecision::Steps { thought, steps })
+}
+
+fn split_actions(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut quote = '"';
+    for ch in s.chars() {
+        match ch {
+            '\'' | '"' if !in_str => { in_str = true; quote = ch; cur.push(ch); }
+            c if in_str && c == quote => { in_str = false; cur.push(ch); }
+            '(' if !in_str => { depth += 1; cur.push(ch); }
+            ')' if !in_str => { depth -= 1; cur.push(ch); if depth <= 0 { let t=cur.trim().trim_end_matches(';').trim().to_string(); if !t.is_empty(){out.push(t);} cur.clear(); depth=0; } }
+            ';' if !in_str && depth == 0 => { let t=cur.trim().to_string(); if !t.is_empty(){out.push(t);} cur.clear(); }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim().trim_end_matches(';').trim().to_string();
+    if !t.is_empty() { out.push(t); }
+    out
+}
+
+fn parse_ui_tars_finished(s: &str) -> Option<String> {
+    let l = s.to_ascii_lowercase();
+    if !l.starts_with("finished") { return None; }
+    if let Some(content) = extract_named_arg(s, "content") { return Some(content); }
+    Some("Done".to_string())
+}
+
+fn parse_ui_tars_action_call(s: &str) -> Option<PlannedStep> {
+    let name = s.split('(').next()?.trim().to_ascii_lowercase();
+    let args_xy = |x: i32, y: i32| serde_json::json!({"x": x, "y": y});
+    match name.as_str() {
+        "click" | "left_single" => {
+            let (x,y) = extract_point(s)?;
+            Some(PlannedStep { tool: "click".into(), args: args_xy(x,y) })
+        }
+        "left_double" => {
+            let (x,y) = extract_point(s)?;
+            Some(PlannedStep { tool: "click".into(), args: serde_json::json!({"x":x,"y":y,"double":true}) })
+        }
+        "right_single" => {
+            let (x,y) = extract_point(s)?;
+            Some(PlannedStep { tool: "click".into(), args: serde_json::json!({"x":x,"y":y,"button":"right"}) })
+        }
+        "hover" | "mouse_move" => {
+            let (x,y) = extract_point(s)?;
+            Some(PlannedStep { tool: "move_mouse".into(), args: args_xy(x,y) })
+        }
+        "drag" => {
+            let pts = extract_points(s);
+            if pts.len() >= 2 {
+                let (x1,y1)=pts[0]; let (x2,y2)=pts[1];
+                return Some(PlannedStep { tool: "drag".into(), args: serde_json::json!({"from_x":x1,"from_y":y1,"to_x":x2,"to_y":y2}) });
+            }
+            None
+        }
+        "type" => {
+            let content = extract_named_arg(s, "content").unwrap_or_default();
+            Some(PlannedStep { tool: "type_text".into(), args: serde_json::json!({"text": content}) })
+        }
+        "hotkey" | "press" => {
+            let key = extract_named_arg(s, "key").or_else(|| extract_named_arg(s, "keys")).unwrap_or_default();
+            let key = key.replace(' ', "+").to_lowercase();
+            Some(PlannedStep { tool: "hotkey".into(), args: serde_json::json!({"keys": key}) })
+        }
+        "scroll" => {
+            let (x,y) = extract_point(s).unwrap_or((0,0));
+            let direction = extract_named_arg(s, "direction").unwrap_or_else(|| "down".into());
+            let amount = extract_named_arg(s, "amount").and_then(|v| v.parse::<i32>().ok()).unwrap_or(3);
+            let dir = direction.to_ascii_lowercase();
+            let signed = if dir.contains("up") { amount.abs() } else { -amount.abs() };
+            let mut a = serde_json::json!({"dx":0,"dy":signed});
+            if x!=0 || y!=0 { a["x"]=serde_json::json!(x); a["y"]=serde_json::json!(y); }
+            Some(PlannedStep { tool: "scroll".into(), args: a })
+        }
+        "wait" => Some(PlannedStep { tool: "wait".into(), args: serde_json::json!({"ms": 1000}) }),
+        _ => None,
+    }
+}
+
+fn extract_named_arg(s: &str, name: &str) -> Option<String> {
+    for quote in ['\'', '"'] {
+        let needle = format!("{name}={quote}");
+        if let Some(i) = s.find(&needle) {
+            let rest = &s[i+needle.len()..];
+            if let Some(end) = rest.find(quote) { return Some(rest[..end].to_string()); }
+        }
+    }
+    None
+}
+
+fn extract_points(s: &str) -> Vec<(i32,i32)> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find("<point>") {
+        if let Some(end) = rest[start..].find("</point>") {
+            let inner = &rest[start+7..start+end];
+            if let Some(p) = parse_xy_pair(inner) { out.push(p); }
+            rest = &rest[start+end+8..];
+        } else { break; }
+    }
+    if !out.is_empty() { return out; }
+
+    // Find all parenthesized numeric tuples, including nested ones like start_box='(100,200)'.
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            // scan forward to find the next ')' from this '('
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b')' { j += 1; }
+            if j < bytes.len() {
+                let inner = &s[i+1..j];
+                let nums: Vec<f32> = inner
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|t| !t.trim().is_empty())
+                    .filter_map(|t| t.trim().trim_matches(|c: char| c=='\'' || c=='"' ).parse::<f32>().ok())
+                    .collect();
+                if nums.len() == 2 {
+                    out.push((nums[0].round() as i32, nums[1].round() as i32));
+                } else if nums.len() == 4 {
+                    out.push((nums[0].round() as i32, nums[1].round() as i32));
+                    out.push((nums[2].round() as i32, nums[3].round() as i32));
+                }
+                // don't jump past j; nested parens may exist
+            }
+        }
+        i += 1;
+    }
+    if !out.is_empty() { return out; }
+
+    // Fallback: extract first two integers from the string.
+    let nums: Vec<i32> = s
+        .split(|c: char| !c.is_ascii_digit() && c != '-' )
+        .filter(|t| !t.is_empty() && *t != "-")
+        .filter_map(|t| t.parse::<i32>().ok())
+        .collect();
+    if nums.len() >= 2 { out.push((nums[0], nums[1])); }
+    out
+}
+
+fn parse_xy_pair(s: &str) -> Option<(i32,i32)> {
+    let nums: Vec<i32> = s.split(|c: char| c==',' || c==' ' || c=='\n' || c=='\t').filter(|t| !t.trim().is_empty()).filter_map(|t| t.trim().parse::<f32>().ok().map(|v| v.round() as i32)).collect();
+    if nums.len() >= 2 { Some((nums[0], nums[1])) } else { None }
+}
+
+fn extract_point(s: &str) -> Option<(i32,i32)> { extract_points(s).into_iter().next() }

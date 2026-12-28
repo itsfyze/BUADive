@@ -79,7 +79,9 @@ impl WarmByokClient {
         };
         let empty: Vec<(String, String)> = Vec::new();
         let (raw_text, _) = match kind {
-            ProviderKind::OpenAiByok => self.send_openai(byok, &req, &empty, None).await?,
+            ProviderKind::OpenAiByok | ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi => {
+                self.send_openai(kind, byok, &req, &empty, None).await?
+            }
             ProviderKind::AnthropicByok => self.send_anthropic(byok, &req, &empty, None).await?,
             ProviderKind::GeminiByok => self.send_gemini(byok, &req, &empty, None).await?,
             _ => return Err(anyhow!("not a BYOK provider")),
@@ -111,8 +113,8 @@ impl WarmByokClient {
 
         let fut = async {
             match kind {
-                ProviderKind::OpenAiByok => {
-                    self.send_openai(byok, req, &history, delta_tx.as_ref()).await
+                ProviderKind::OpenAiByok | ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi => {
+                    self.send_openai(kind, byok, req, &history, delta_tx.as_ref()).await
                 }
                 ProviderKind::AnthropicByok => {
                     self.send_anthropic(byok, req, &history, delta_tx.as_ref()).await
@@ -156,33 +158,85 @@ impl WarmByokClient {
 
     async fn send_openai(
         &self,
+        kind: &ProviderKind,
         byok: &ByokConfig,
         req: &TurnRequest,
         history: &[(String, String)],
         delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
     ) -> Result<(String, String)> {
-        let key = byok.openai_api_key.trim();
-        if key.is_empty() {
-            return Err(anyhow!("OpenAI API key is empty — set it in Settings"));
-        }
-        let base = if byok.openai_base_url.trim().is_empty() {
-            "https://api.openai.com/v1"
+        let is_local = kind.is_local();
+        let (key, base, max_tokens, timeout_secs, stream, send_reasoning) = if is_local {
+            let local = &byok.local;
+            let base = if local.base_url.trim().is_empty() {
+                match kind {
+                    ProviderKind::LmStudio => "http://127.0.0.1:1234/v1",
+                    ProviderKind::Ollama => "http://127.0.0.1:11434/v1",
+                    ProviderKind::LlamaCpp => "http://127.0.0.1:8080/v1",
+                    _ => "http://127.0.0.1:1234/v1",
+                }
+            } else {
+                local.base_url.trim().trim_end_matches('/')
+            }.to_string();
+            (local.api_key.trim().to_string(), base, local.max_tokens.max(256), local.timeout_secs.max(15), local.stream, local.send_reasoning)
         } else {
-            byok.openai_base_url.trim_end_matches('/')
+            let key = byok.openai_api_key.trim().to_string();
+            if key.is_empty() {
+                return Err(anyhow!("OpenAI API key is empty - set it in Settings"));
+            }
+            let base = if byok.openai_base_url.trim().is_empty() {
+                "https://api.openai.com/v1".to_string()
+            } else {
+                byok.openai_base_url.trim_end_matches('/').to_string()
+            };
+            (key, base, 0u32, 60u64, true, true)
         };
 
-        let mut messages: Vec<Value> = Vec::with_capacity(history.len() * 2 + 2);
-        if !req.system_prompt.is_empty() {
-            messages.push(json!({ "role": "system", "content": req.system_prompt }));
+        let mut system_prompt = req.system_prompt.clone();
+        if is_local {
+            let model_l = req.model.to_ascii_lowercase();
+            let is_ui_tars = model_l.contains("ui-tars") || model_l.contains("uitars") || byok.local.action_format.eq_ignore_ascii_case("ui_tars");
+            if is_ui_tars {
+                system_prompt = "You are a GUI agent. You are given a task and a screenshot. Output a short Thought then one Action. Use this format:\nThought: ...\nAction: click(start_box='(x,y)') or left_double(start_box='(x,y)') or right_single(start_box='(x,y)') or drag(start_box='(x1,y1)', end_box='(x2,y2)') or type(content='text') or hotkey(key='ctrl+c') or scroll(start_box='(x,y)', direction='down') or finished(content='done'). Coordinates are pixel coordinates in the screenshot.".to_string();
+            }
         }
-        for (u, a) in history {
+
+        let mut messages: Vec<Value> = Vec::with_capacity(history.len() * 2 + 2);
+        if !system_prompt.is_empty() {
+            messages.push(json!({ "role": "system", "content": system_prompt }));
+        }
+        // For local models, keep history small to avoid context overflow.
+        let history_to_use: Vec<(String, String)> = if is_local {
+            let keep = if byok.local.context_length <= 8192 { 2 } else if byok.local.context_length <= 16384 { 4 } else { 6 };
+            let n = history.len();
+            history.iter().skip(n.saturating_sub(keep)).cloned().collect()
+        } else {
+            history.to_vec()
+        };
+        for (u, a) in history_to_use {
             messages.push(json!({ "role": "user", "content": u }));
             messages.push(json!({ "role": "assistant", "content": a }));
         }
+        let mut prompt_text = req.prompt.clone();
+        if is_local {
+            // Rough budget: reserve output tokens + margin, then trim prompt text.
+            let ctx = byok.local.context_length.max(2048) as usize;
+            let reserve = (max_tokens as usize).saturating_add(512);
+            let budget_chars = ctx.saturating_sub(reserve).saturating_mul(3); // conservative chars/token
+            let sys_chars = system_prompt.chars().count();
+            let hist_chars: usize = messages.iter().skip(1).map(|m| m.to_string().chars().count()).sum();
+            let image_cost_chars = req.images.len() * 1200; // rough metadata/placeholder cost; actual image tokens are handled by server
+            let used = sys_chars.saturating_add(hist_chars).saturating_add(image_cost_chars);
+            let avail = budget_chars.saturating_sub(used).max(512);
+            if prompt_text.chars().count() > avail {
+                // Keep tail (most recent state) and a small head note.
+                let tail: String = prompt_text.chars().rev().take(avail).collect::<String>().chars().rev().collect();
+                prompt_text = format!("[prompt trimmed to fit local context]\n{}", tail);
+            }
+        }
         if req.images.is_empty() {
-            messages.push(json!({ "role": "user", "content": req.prompt }));
+            messages.push(json!({ "role": "user", "content": prompt_text }));
         } else {
-            let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
+            let mut user_parts = vec![json!({ "type": "text", "text": prompt_text })];
             for img in &req.images {
                 let detail = if img.base64_data.len() <= 24_000 { "low" } else { "auto" };
                 user_parts.push(json!({
@@ -199,22 +253,31 @@ impl WarmByokClient {
         let mut body = json!({
             "model": req.model,
             "messages": messages,
-            "stream": true
+            "stream": stream
         });
-        if is_openai_reasoning_model(&req.model) {
+        if is_local {
+            if max_tokens > 0 { body["max_tokens"] = json!(max_tokens); }
+            body["temperature"] = json!(0.1);
+            if send_reasoning && is_openai_reasoning_model(&req.model) {
+                body["reasoning_effort"] = json!(req.effort.as_str());
+            }
+        } else if is_openai_reasoning_model(&req.model) {
             body["reasoning_effort"] = json!(req.effort.as_str());
         } else {
             body["temperature"] = json!(0.1);
         }
 
-        let resp = self
-            .http
-            .post(format!("{}/chat/completions", base))
-            .bearer_auth(key)
+        let mut req_builder = self.http.post(format!("{}/chat/completions", base));
+        if !key.is_empty() {
+            req_builder = req_builder.bearer_auth(&key);
+        }
+        let resp = req_builder
+            .timeout(std::time::Duration::from_secs(timeout_secs))
             .json(&body)
             .send()
-            .await?;
-        let resp = ensure_success(resp, key).await?;
+            .await
+            .map_err(|e| anyhow!(redact_secret(&format!("Provider request failed: {e}"), &key)))?;
+        let resp = ensure_success(resp, &key).await?;
 
         read_sse_or_json(resp, SseVendor::OpenAi, delta_tx).await
     }
@@ -430,6 +493,11 @@ fn extract_error_detail(body: &str) -> String {
     truncate_snippet(&collapsed)
 }
 
+fn redact_secret(s: &str, secret: &str) -> String {
+    if secret.is_empty() { return s.to_string(); }
+    s.replace(secret, "[REDACTED]")
+}
+
 fn truncate_snippet(s: &str) -> String {
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -462,12 +530,22 @@ async fn read_sse_or_json(
 
     if !is_sse {
         let body: Value = resp.json().await?;
-        let text = extract_non_stream_text(&body, vendor);
-        return Ok((text, String::new()));
+        if let Some(err) = extract_provider_error_value(&body) {
+            return Err(anyhow!("{}", err));
+        }
+        let (text, thoughts) = extract_non_stream_text(&body, vendor);
+        if text.trim().is_empty() {
+            let finish = extract_finish_reason(&body);
+            let diag = describe_empty_response(&body, vendor, finish.as_deref(), &thoughts);
+            return Err(anyhow!("{}", diag));
+        }
+        return Ok((text, thoughts));
     }
 
     let mut text = String::new();
     let mut thoughts = String::new();
+    let mut tool_call_buf: Vec<(String, String)> = Vec::new();
+    let mut finish_reason: Option<String> = None;
     // Keep raw bytes until a line is complete: a chunk can end inside a multi-byte character.
     let mut buf: Vec<u8> = Vec::new();
 
@@ -485,7 +563,13 @@ async fn read_sse_or_json(
             let Ok(evt) = serde_json::from_str::<Value>(data) else {
                 continue;
             };
-            consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
+            if let Some(err) = extract_provider_error_value(&evt) {
+                return Err(anyhow!("{}", err));
+            }
+            if let Some(fr) = evt.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
+                if !fr.is_empty() && fr != "null" { finish_reason = Some(fr.to_string()); }
+            }
+            consume_sse_event(&evt, vendor, &mut text, &mut thoughts, &mut tool_call_buf, delta_tx);
         }
     }
 
@@ -494,9 +578,23 @@ async fn read_sse_or_json(
     if let Some(data) = tail.trim().strip_prefix("data:").map(str::trim) {
         if !data.is_empty() && data != "[DONE]" {
             if let Ok(evt) = serde_json::from_str::<Value>(data) {
-                consume_sse_event(&evt, vendor, &mut text, &mut thoughts, delta_tx);
+                if let Some(err) = extract_provider_error_value(&evt) {
+                    return Err(anyhow!("{}", err));
+                }
+                if let Some(fr) = evt.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()) {
+                    if !fr.is_empty() && fr != "null" { finish_reason = Some(fr.to_string()); }
+                }
+                consume_sse_event(&evt, vendor, &mut text, &mut thoughts, &mut tool_call_buf, delta_tx);
             }
         }
+    }
+
+    if text.trim().is_empty() {
+        if let Some(tool_text) = tool_calls_to_text(&tool_call_buf) {
+            return Ok((tool_text, thoughts));
+        }
+        let diag = describe_empty_stream_response(vendor, finish_reason.as_deref(), &thoughts);
+        return Err(anyhow!("{}", diag));
     }
 
     Ok((text, thoughts))
@@ -507,6 +605,7 @@ fn consume_sse_event(
     vendor: SseVendor,
     text: &mut String,
     thoughts: &mut String,
+    tool_call_buf: &mut Vec<(String, String)>,
     delta_tx: Option<&mpsc::UnboundedSender<TurnDelta>>,
 ) {
     match vendor {
@@ -515,6 +614,7 @@ fn consume_sse_event(
                 if let Some(th) = delta
                     .get("reasoning_content")
                     .or_else(|| delta.get("reasoning"))
+                    .or_else(|| delta.get("thought"))
                     .and_then(|v| v.as_str())
                 {
                     if !th.is_empty() {
@@ -532,6 +632,14 @@ fn consume_sse_event(
                         }
                     }
                 }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        if tool_call_buf.len() <= idx { tool_call_buf.resize(idx + 1, (String::new(), String::new())); }
+                        if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str()) { tool_call_buf[idx].0.push_str(name); }
+                        if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) { tool_call_buf[idx].1.push_str(args); }
+                    }
+                }
             }
         }
         SseVendor::Anthropic => {
@@ -542,18 +650,14 @@ fn consume_sse_event(
                         if let Some(th) = delta.get("thinking").and_then(|v| v.as_str()) {
                             if !th.is_empty() {
                                 thoughts.push_str(th);
-                                if let Some(tx) = delta_tx {
-                                    let _ = tx.send(TurnDelta::Thought(th.to_string()));
-                                }
+                                if let Some(tx) = delta_tx { let _ = tx.send(TurnDelta::Thought(th.to_string())); }
                             }
                         }
                     } else if dtype == "text_delta" {
                         if let Some(c) = delta.get("text").and_then(|v| v.as_str()) {
                             if !c.is_empty() {
                                 text.push_str(c);
-                                if let Some(tx) = delta_tx {
-                                    let _ = tx.send(TurnDelta::Text(c.to_string()));
-                                }
+                                if let Some(tx) = delta_tx { let _ = tx.send(TurnDelta::Text(c.to_string())); }
                             }
                         }
                     }
@@ -561,27 +665,16 @@ fn consume_sse_event(
             }
         }
         SseVendor::Gemini => {
-            if let Some(parts) = evt
-                .pointer("/candidates/0/content/parts")
-                .and_then(|v| v.as_array())
-            {
+            if let Some(parts) = evt.pointer("/candidates/0/content/parts").and_then(|v| v.as_array()) {
                 for part in parts {
-                    let Some(txt) = part.get("text").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    if txt.is_empty() {
-                        continue;
-                    }
+                    let Some(txt) = part.get("text").and_then(|v| v.as_str()) else { continue; };
+                    if txt.is_empty() { continue; }
                     if part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
                         thoughts.push_str(txt);
-                        if let Some(tx) = delta_tx {
-                            let _ = tx.send(TurnDelta::Thought(txt.to_string()));
-                        }
+                        if let Some(tx) = delta_tx { let _ = tx.send(TurnDelta::Thought(txt.to_string())); }
                     } else {
                         text.push_str(txt);
-                        if let Some(tx) = delta_tx {
-                            let _ = tx.send(TurnDelta::Text(txt.to_string()));
-                        }
+                        if let Some(tx) = delta_tx { let _ = tx.send(TurnDelta::Text(txt.to_string())); }
                     }
                 }
             }
@@ -589,24 +682,98 @@ fn consume_sse_event(
     }
 }
 
-fn extract_non_stream_text(resp: &Value, vendor: SseVendor) -> String {
+fn extract_non_stream_text(resp: &Value, vendor: SseVendor) -> (String, String) {
     match vendor {
-        SseVendor::OpenAi => resp
-            .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        SseVendor::Anthropic => resp
-            .pointer("/content/0/text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        SseVendor::Gemini => resp
-            .pointer("/candidates/0/content/parts/0/text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        SseVendor::OpenAi => {
+            let msg = resp.pointer("/choices/0/message").cloned().unwrap_or(Value::Null);
+            let content = msg.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let reasoning = msg.get("reasoning_content").or_else(|| msg.get("reasoning")).or_else(|| msg.get("thought")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if !content.trim().is_empty() { return (content, reasoning); }
+            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                for tc in tcs {
+                    let name = tc.pointer("/function/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let args = tc.pointer("/function/arguments").and_then(|v| v.as_str()).unwrap_or("{}").to_string();
+                    if !name.is_empty() { pairs.push((name, args)); }
+                }
+                if let Some(text) = tool_calls_to_text(&pairs) { return (text, reasoning); }
+            }
+            (content, reasoning)
+        }
+        SseVendor::Anthropic => {
+            let mut text = String::new();
+            let mut thoughts = String::new();
+            if let Some(parts) = resp.get("content").and_then(|v| v.as_array()) {
+                for part in parts {
+                    match part.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+                        "text" => if let Some(t) = part.get("text").and_then(|v| v.as_str()) { text.push_str(t); },
+                        "thinking" => if let Some(t) = part.get("thinking").and_then(|v| v.as_str()) { thoughts.push_str(t); },
+                        _ => {}
+                    }
+                }
+            }
+            (text, thoughts)
+        }
+        SseVendor::Gemini => {
+            let mut text = String::new();
+            let mut thoughts = String::new();
+            if let Some(parts) = resp.pointer("/candidates/0/content/parts").and_then(|v| v.as_array()) {
+                for part in parts {
+                    let Some(txt) = part.get("text").and_then(|v| v.as_str()) else { continue; };
+                    if part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) { thoughts.push_str(txt); } else { text.push_str(txt); }
+                }
+            }
+            (text, thoughts)
+        }
     }
+}
+
+fn extract_provider_error_value(v: &Value) -> Option<String> {
+    let root = v.as_array().and_then(|a| a.first()).unwrap_or(v);
+    let err = root.get("error")?;
+    if err.is_null() { return None; }
+    if let Some(s) = err.as_str() { let t = s.trim(); if !t.is_empty() { return Some(t.to_string()); } }
+    if let Some(obj) = err.as_object() {
+        let msg = obj.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let code = obj.get("code").and_then(|v| v.as_str()).or_else(|| obj.get("type").and_then(|v| v.as_str())).unwrap_or("").trim();
+        if !msg.is_empty() || !code.is_empty() { return Some(if code.is_empty() { msg.to_string() } else { format!("{code}: {msg}") }); }
+    }
+    None
+}
+
+fn extract_finish_reason(resp: &Value) -> Option<String> {
+    resp.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()).map(|s| s.to_string())
+        .or_else(|| resp.pointer("/candidates/0/finishReason").and_then(|v| v.as_str()).map(|s| s.to_string()))
+}
+
+fn tool_calls_to_text(calls: &[(String, String)]) -> Option<String> {
+    let mut steps: Vec<Value> = Vec::new();
+    for (name, args_raw) in calls {
+        let name = name.trim();
+        if name.is_empty() { continue; }
+        let args: Value = serde_json::from_str(args_raw).unwrap_or_else(|_| json!({"raw": args_raw}));
+        steps.push(json!({"tool": name, "args": args}));
+    }
+    if steps.is_empty() { return None; }
+    if steps.len() == 1 { return Some(steps[0].to_string()); }
+    Some(json!({"steps": steps}).to_string())
+}
+
+fn describe_empty_response(body: &Value, _vendor: SseVendor, finish_reason: Option<&str>, thoughts: &str) -> String {
+    let fr = finish_reason.unwrap_or("").to_ascii_lowercase();
+    if fr.contains("length") { return "Model output was cut off (finish_reason=length). Increase context/max tokens or reduce prompt size.".into(); }
+    if fr.contains("content_filter") || fr.contains("safety") { return format!("Model returned no actionable text (finish_reason={}).", finish_reason.unwrap_or("content_filter")); }
+    if !thoughts.trim().is_empty() { return "Model returned reasoning but no actionable text. Use a model/preset that emits final content, or disable reasoning-only output.".into(); }
+    let snippet = truncate_snippet(&body.to_string());
+    format!("Model returned no actionable text{}.", if snippet.is_empty() { String::new() } else { format!(" Response: {snippet}") })
+}
+
+fn describe_empty_stream_response(_vendor: SseVendor, finish_reason: Option<&str>, thoughts: &str) -> String {
+    let fr = finish_reason.unwrap_or("").to_ascii_lowercase();
+    if fr.contains("length") { return "Model output was cut off (finish_reason=length). Increase context/max tokens or reduce prompt size.".into(); }
+    if fr.contains("content_filter") || fr.contains("safety") { return format!("Model returned no actionable text (finish_reason={}).", finish_reason.unwrap_or("content_filter")); }
+    if !thoughts.trim().is_empty() { return "Model returned reasoning but no actionable text. Use a model/preset that emits final content, or disable reasoning-only output.".into(); }
+    format!("Model returned an empty response{}. Check the local model server logs and model compatibility.", finish_reason.map(|f| format!(" (finish_reason={f})")).unwrap_or_default())
 }
 
 fn is_openai_reasoning_model(model: &str) -> bool {
@@ -950,6 +1117,7 @@ mod tests {
                     anthropic_base_url: base.clone(),
                     gemini_api_key: "test".into(),
                     gemini_base_url: base,
+                    local: Default::default(),
                 };
                 let request = TurnRequest {
                     system_prompt: String::new(),
@@ -1035,6 +1203,7 @@ mod tests {
                 anthropic_base_url: base.clone(),
                 gemini_api_key: secret.into(),
                 gemini_base_url: base,
+                local: Default::default(),
             };
             let request = TurnRequest {
                 system_prompt: String::new(),

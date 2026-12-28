@@ -75,6 +75,7 @@ pub fn command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::OpenAiByok => "http",
         ProviderKind::AnthropicByok => "http",
         ProviderKind::GeminiByok => "http",
+        ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi => "http",
     }
 }
 
@@ -91,6 +92,10 @@ pub fn login_command_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::OpenAiByok => "Set OpenAI API key in Settings",
         ProviderKind::AnthropicByok => "Set Anthropic API key in Settings",
         ProviderKind::GeminiByok => "Set Gemini API key in Settings",
+        ProviderKind::LmStudio => "Start LM Studio and enable the local server",
+        ProviderKind::Ollama => "Start Ollama and pull a model",
+        ProviderKind::LlamaCpp => "Start llama.cpp server (--api)",
+        ProviderKind::LocalOpenAi => "Start your local OpenAI-compatible server",
     }
 }
 
@@ -107,6 +112,7 @@ pub fn protocol_for_provider(kind: &ProviderKind) -> &'static str {
         ProviderKind::OpenAiByok | ProviderKind::AnthropicByok | ProviderKind::GeminiByok => {
             "byok-http-sse"
         }
+        ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi => "local-openai-http"
     }
 }
 
@@ -211,6 +217,18 @@ pub fn fallback_models(kind: &ProviderKind) -> Vec<ModelInfo> {
         ProviderKind::GeminiByok => vec![
             ModelInfo { id: "gemini-2.5-flash".into(), name: "Gemini 2.5 Flash".into(), description: "".into(), supported_efforts: effort_none() },
             ModelInfo { id: "gemini-2.5-pro".into(), name: "Gemini 2.5 Pro".into(), description: "".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::LmStudio => vec![
+            ModelInfo { id: "ui-tars-1.5-7b".into(), name: "UI-TARS 1.5 7B".into(), description: "Local vision/action model (LM Studio)".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::Ollama => vec![
+            ModelInfo { id: "llama3.2-vision".into(), name: "Llama 3.2 Vision".into(), description: "Local vision model (Ollama)".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::LlamaCpp => vec![
+            ModelInfo { id: "local-model".into(), name: "Local model".into(), description: "llama.cpp server model".into(), supported_efforts: effort_none() },
+        ],
+        ProviderKind::LocalOpenAi => vec![
+            ModelInfo { id: "local-model".into(), name: "Local model".into(), description: "OpenAI-compatible local model".into(), supported_efforts: effort_none() },
         ],
     }
 }

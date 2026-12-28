@@ -186,8 +186,8 @@ impl CompanionState {
             custom_test_edit: TextEdit::new("Open Calculator and compute 57 * 8"),
             model_edit: TextEdit::new(&cfg.model),
             hotkey_edit: TextEdit::new(&cfg.hotkeys.toggle_notch),
-            openai_key_edit: TextEdit::new(&cfg.api().openai_api_key),
-            openai_url_edit: TextEdit::new(&cfg.api().openai_base_url),
+            openai_key_edit: TextEdit::new(if cfg.provider.is_local() { &cfg.api().local.api_key } else { &cfg.api().openai_api_key }),
+            openai_url_edit: TextEdit::new(if cfg.provider.is_local() { &cfg.api().local.base_url } else { &cfg.api().openai_base_url }),
             anthropic_key_edit: TextEdit::new(&cfg.api().anthropic_api_key),
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
@@ -890,12 +890,16 @@ impl CompanionState {
         let api = self.cfg_snapshot.accounts.iter_mut()
             .find(|a| a.kind.is_byok() && a.kind == self.cfg_snapshot.provider && a.selected)
             .map_or(&mut self.cfg_snapshot.byok, |a| &mut a.api);
-        api.openai_api_key = self.openai_key_edit.text.trim().to_string();
-        api.openai_base_url = self.openai_url_edit.text.trim().to_string();
+        api.openai_api_key = if self.cfg_snapshot.provider.is_local() { api.openai_api_key.clone() } else { self.openai_key_edit.text.trim().to_string() };
+        api.openai_base_url = if self.cfg_snapshot.provider.is_local() { api.openai_base_url.clone() } else { self.openai_url_edit.text.trim().to_string() };
         api.anthropic_api_key = self.anthropic_key_edit.text.trim().to_string();
         api.anthropic_base_url = self.anthropic_url_edit.text.trim().to_string();
         api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
+        if self.cfg_snapshot.provider.is_local() {
+            api.local.api_key = self.openai_key_edit.text.trim().to_string();
+            api.local.base_url = self.openai_url_edit.text.trim().to_string();
+        }
 
         if let Some(ref deps) = self.deps {
             let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
@@ -3254,6 +3258,14 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
                 &s.anthropic_url_edit,
                 ProviderKind::AnthropicByok,
             ),
+            ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi => (
+                "API key (optional)",
+                "(optional) local server key",
+                "http://127.0.0.1:1234/v1 (local endpoint)",
+                &s.openai_key_edit,
+                &s.openai_url_edit,
+                s.cfg_snapshot.provider.clone(),
+            ),
             _ => (
                 "Gemini API Key",
                 "AIza...",
@@ -3265,7 +3277,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
         };
 
     let key_input = match kind {
-        ProviderKind::OpenAiByok => TextInput::new(key_edit)
+        ProviderKind::OpenAiByok | ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi => TextInput::new(key_edit)
             .secure()
             .width(None)
             .placeholder(key_placeholder)
@@ -3292,13 +3304,13 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit) -> El {
     };
 
     let url_input = match kind {
-        ProviderKind::OpenAiByok => TextInput::new(url_edit)
+        ProviderKind::OpenAiByok | ProviderKind::LmStudio | ProviderKind::Ollama | ProviderKind::LlamaCpp | ProviderKind::LocalOpenAi => TextInput::new(url_edit)
             .width(None)
             .placeholder(url_placeholder)
             .on_edit(|s: &mut CompanionState| &mut s.openai_url_edit)
             .on_blur(|s: &mut CompanionState, _| s.commit_config(true))
             .build(k)
-            .label("Base URL override"),
+            .label("Base URL"),
         ProviderKind::AnthropicByok => TextInput::new(url_edit)
             .width(None)
             .placeholder(url_placeholder)
